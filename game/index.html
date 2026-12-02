@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumen Drift — Neon Salvage Arcade</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #04050d; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "Courier New", monospace; }
+  #wrap { position: relative; width: min(100vw, 160vh); aspect-ratio: 8 / 5; }
+  canvas { display: block; width: 100%; height: 100%; background: #04050d;
+           border: 1px solid #1b2b4a; box-shadow: 0 0 60px rgba(40, 120, 255, .25); }
+  #hint { position: absolute; left: 0; right: 0; bottom: -26px; text-align: center;
+          color: #4d6a94; font-size: 12px; letter-spacing: 1px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="hint">ARROWS / WASD — FLY &nbsp;·&nbsp; SPACE / CLICK — FIRE &nbsp;·&nbsp; P — PAUSE &nbsp;·&nbsp; M — SOUND</div>
+</div>
+<script>
+'use strict';
+/* LUMEN DRIFT — pilot a salvage drone through a neon void.
+   Collect lumen cores, dodge mines, outgun hunter drones. Waves escalate.
+   Original game: code, art, names and sounds made for this entry. */
+
+// ---------- constants ----------
+const W = 960, H = 600;
+const TAU = Math.PI * 2;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// ---------- seeded rng (Math.random in play, fixed seed for ?shot= renders) ----------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+let rng = Math.random;
+const rand = (a, b) => a + rng() * (b - a);
+const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+
+// ---------- tiny synth (WebAudio, no files) ----------
+const AudioFX = {
+  ctx: null, muted: false,
+  init() {
+    if (!this.ctx) { try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { this.ctx = null; } }
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+  },
+  blip(freq, dur, type, vol, slide) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || 'square'; o.frequency.setValueAtTime(freq, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, slide), t + dur);
+    g.gain.setValueAtTime(vol || 0.08, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.ctx.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  shoot() { this.blip(880, 0.07, 'square', 0.045, 320); },
+  pickup(combo) { this.blip(520 + combo * 60, 0.12, 'sine', 0.09, 980); },
+  boom() { this.blip(160, 0.35, 'sawtooth', 0.12, 40); },
+  wave() { this.blip(330, 0.18, 'triangle', 0.09, 660); this.blip(660, 0.22, 'triangle', 0.07, 990); },
+  over() { this.blip(220, 0.9, 'sawtooth', 0.1, 55); }
+};
+
+// ---------- input ----------
+const keys = {};
+const mouse = { x: W / 2, y: H / 2, down: false, active: false };
+window.addEventListener('keydown', (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
+  AudioFX.init();
+  if (e.key === 'Enter' || e.key === ' ') Game.pressAction();
+  if (e.key.toLowerCase() === 'p') Game.togglePause();
+  if (e.key.toLowerCase() === 'm') { AudioFX.muted = !AudioFX.muted; }
+});
+window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('mousemove', (e) => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) / r.width * W;
+  mouse.y = (e.clientY - r.top) / r.height * H;
+  mouse.active = true;
+});
+canvas.addEventListener('mousedown', (e) => { mouse.down = true; AudioFX.init(); Game.pressAction(); });
+window.addEventListener('mouseup', () => { mouse.down = false; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ---------- glow sprites (pre-rendered, cheap) ----------
+function glowSprite(color, inner) {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 2, 32, 32, 32);
+  grad.addColorStop(0, inner || '#ffffff');
+  grad.addColorStop(0.35, color);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 64, 64);
+  return c;
+}
+const SPR = {
+  cyan: glowSprite('rgba(0,229,255,0.85)'),
+  gold: glowSprite('rgba(255,196,0,0.9)'),
+  red: glowSprite('rgba(255,45,85,0.9)'),
+  magenta: glowSprite('rgba(255,0,204,0.85)'),
+  white: glowSprite('rgba(220,240,255,0.9)'),
+  green: glowSprite('rgba(0,255,150,0.85)')
+};
+
+// ---------- starfield + nebula ----------
+const stars = [];
+for (let i = 0; i < 150; i++) {
+  stars.push({ x: rng() * W, y: rng() * H, z: rand(0.15, 1), s: rand(0.6, 2.1), tw: rand(0, TAU) });
+}
+const nebulas = [
+  { x: 180, y: 130, r: 260, c: 'rgba(64,40,160,0.20)' },
+  { x: 780, y: 420, r: 300, c: 'rgba(0,90,140,0.16)' },
+  { x: 520, y: 80, r: 200, c: 'rgba(150,30,110,0.12)' },
+  { x: 120, y: 500, r: 220, c: 'rgba(20,120,90,0.10)' }
+];
+
+// ---------- game state ----------
+const Game = {
+  state: 'menu',        // menu | playing | waveclear | gameover | paused
+  score: 0, best: 0, lives: 3, wave: 1, combo: 0, comboTimer: 0,
+  coresGot: 0, kills: 0, time: 0, shake: 0, banner: '', bannerT: 0,
+  player: null, cores: [], mines: [], hunters: [], bolts: [], orbs: [], parts: [], floats: [],
+  fireCd: 0, waveClearT: 0,
+  loadBest() { try { this.best = parseInt(localStorage.getItem('lumen-drift-best') || '0', 10) || 0; } catch (e) { this.best = 0; } },
+  saveBest() { try { if (this.score > this.best) localStorage.setItem('lumen-drift-best', String(this.score)); } catch (e) {} },
+  reset() {
+    this.score = 0; this.lives = 3; this.wave = 1; this.combo = 0; this.comboTimer = 0;
+    this.coresGot = 0; this.kills = 0; this.time = 0; this.shake = 0;
+    this.cores = []; this.mines = []; this.hunters = []; this.bolts = []; this.orbs = [];
+    this.parts = []; this.floats = [];
+    this.player = { x: W / 2, y: H / 2 + 60, vx: 0, vy: 0, r: 14, angle: -Math.PI / 2, inv: 0, thrust: 0 };
+    this.startWave(1);
+    this.state = 'playing';
+  },
+  startWave(n) {
+    this.wave = n;
+    const coreCount = Math.min(6 + n * 2, 22);
+    const mineCount = Math.min(3 + n, 12);
+    const hunterCount = Math.min(n, 6);
+    for (let i = 0; i < coreCount; i++) this.spawnCore();
+    for (let i = 0; i < mineCount; i++) this.spawnMine();
+    for (let i = 0; i < hunterCount; i++) this.spawnHunter();
+    this.banner = 'WAVE ' + n; this.bannerT = 2.2;
+    AudioFX.wave();
+  },
+  spawnCore() {
+    const kind = rng() < 0.22 ? 'gold' : 'cyan';
+    this.cores.push({ x: rand(50, W - 50), y: rand(60, H - 60), r: 11, kind, ph: rand(0, TAU), val: kind === 'gold' ? 250 : 100 });
+  },
+  spawnMine() {
+    let x, y, tries = 0;
+    do { x = rand(60, W - 60); y = rand(70, H - 70); tries++; }
+    while (tries < 20 && this.player && Math.hypot(x - this.player.x, y - this.player.y) < 130);
+    this.mines.push({ x, y, r: 15, ph: rand(0, TAU), vx: rand(-14, 14), vy: rand(-10, 10) });
+  },
+  spawnHunter() {
+    const edge = Math.floor(rng() * 4);
+    let x = 60, y = 60;
+    if (edge === 0) { x = rand(80, W - 80); y = 50; }
+    if (edge === 1) { x = rand(80, W - 80); y = H - 50; }
+    if (edge === 2) { x = 50; y = rand(80, H - 80); }
+    if (edge === 3) { x = W - 50; y = rand(80, H - 80); }
+    this.hunters.push({ x, y, r: 16, hp: 2, fireT: rand(1.2, 2.6), ph: rand(0, TAU) });
+  },
+  pressAction() {
+    if (this.state === 'menu' || this.state === 'gameover') this.reset();
+  },
+  togglePause() {
+    if (this.state === 'playing') this.state = 'paused';
+    else if (this.state === 'paused') this.state = 'playing';
+  },
+  addScore(base, x, y, label) {
+    const mult = 1 + Math.min(this.combo, 20) * 0.1;
+    const pts = Math.round(base * mult);
+    this.score += pts;
+    this.floats.push({ x, y, txt: '+' + pts + (label ? ' ' + label : ''), t: 0, life: 0.9, col: '#7df9ff' });
+  },
+  explode(x, y, color, n, speed) {
+    for (let i = 0; i < n; i++) {
+      const a = rng() * TAU, s = rand(speed * 0.3, speed);
+      this.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: 0, life: rand(0.35, 0.9), col: color, r: rand(1.5, 3.5) });
+    }
+    this.shake = Math.min(this.shake + 7, 14);
+  },
+  hitPlayer() {
+    const p = this.player;
+    if (!p || p.inv > 0 || this.state !== 'playing') return;
+    this.lives--;
+    this.combo = 0; this.comboTimer = 0;
+    this.explode(p.x, p.y, '#ff5b7a', 46, 260);
+    AudioFX.boom();
+    if (this.lives <= 0) {
+      this.state = 'gameover';
+      this.saveBest();
+      AudioFX.over();
+      this.banner = '';
+    } else {
+      p.inv = 2.2;
+      p.x = W / 2; p.y = H / 2 + 60; p.vx = 0; p.vy = 0;
+    }
+  },
+  fireBolt() {
+    const p = this.player;
+    if (!p || this.fireCd > 0) return;
+    this.fireCd = 0.13;
+    const a = p.angle;
+    this.bolts.push({ x: p.x + Math.cos(a) * 20, y: p.y + Math.sin(a) * 20, vx: Math.cos(a) * 560, vy: Math.sin(a) * 560, r: 4, life: 0.9 });
+    AudioFX.shoot();
+    p.thrust = 1;
+  }
+};
+
+// ---------- update ----------
+function step(dt) {
+  Game.time += dt;
+  if (Game.bannerT > 0) Game.bannerT -= dt;
+  if (Game.shake > 0) Game.shake = Math.max(0, Game.shake - dt * 26);
+  updateParticles(dt);
+  updateFloats(dt);
+  if (Game.state === 'menu') { driftMenu(dt); return; }
+  if (Game.state !== 'playing' && Game.state !== 'waveclear') return;
+
+  const p = Game.player;
+  if (p.inv > 0) p.inv -= dt;
+  if (Game.fireCd > 0) Game.fireCd -= dt;
+  if (Game.comboTimer > 0) { Game.comboTimer -= dt; if (Game.comboTimer <= 0) Game.combo = 0; }
+
+  // --- player movement: keyboard thrust + mouse steer ---
+  let ax = 0, ay = 0;
+  if (keys['arrowleft'] || keys['a']) ax -= 1;
+  if (keys['arrowright'] || keys['d']) ax += 1;
+  if (keys['arrowup'] || keys['w']) ay -= 1;
+  if (keys['arrowdown'] || keys['s']) ay += 1;
+  if (ax || ay) {
+    const len = Math.hypot(ax, ay); ax /= len; ay /= len;
+    p.vx += ax * 1500 * dt; p.vy += ay * 1500 * dt;
+    p.angle = Math.atan2(ay, ax);
+    p.thrust = 1;
+  } else if (mouse.active && !mouse.down) {
+    const dx = mouse.x - p.x, dy = mouse.y - p.y, d = Math.hypot(dx, dy);
+    if (d > 8) {
+      p.vx += (dx / d) * 900 * dt; p.vy += (dy / d) * 900 * dt;
+      p.angle = Math.atan2(dy, dx);
+    }
+  }
+  p.vx *= Math.pow(0.12, dt); p.vy *= Math.pow(0.12, dt);
+  const sp = Math.hypot(p.vx, p.vy), MAXV = 340;
+  if (sp > MAXV) { p.vx *= MAXV / sp; p.vy *= MAXV / sp; }
+  p.x = Math.max(18, Math.min(W - 18, p.x + p.vx * dt));
+  p.y = Math.max(44, Math.min(H - 18, p.y + p.vy * dt));
+  if (p.thrust > 0) p.thrust = Math.max(0, p.thrust - dt * 4);
+  if ((ax || ay) && rng() < 0.5) {
+    Game.parts.push({ x: p.x - Math.cos(p.angle) * 16, y: p.y - Math.sin(p.angle) * 16,
+      vx: -Math.cos(p.angle) * 90 + rand(-25, 25), vy: -Math.sin(p.angle) * 90 + rand(-25, 25),
+      t: 0, life: 0.3, col: '#ffb347', r: 2 });
+  }
+  if (keys[' '] || mouse.down) Game.fireBolt();
+  if (mouse.down && mouse.active) {
+    const dx = mouse.x - p.x, dy = mouse.y - p.y;
+    if (Math.hypot(dx, dy) > 10) p.angle = Math.atan2(dy, dx);
+  }
+
+  // --- cores: bob + collect ---
+  for (let i = Game.cores.length - 1; i >= 0; i--) {
+    const c = Game.cores[i]; c.ph += dt * 2.4;
+    if (Math.hypot(c.x - p.x, c.y - p.y) < c.r + p.r) {
+      Game.cores.splice(i, 1);
+      Game.combo++; Game.comboTimer = 3;
+      Game.coresGot++;
+      Game.addScore(c.val, c.x, c.y, Game.combo >= 3 ? 'COMBO x' + (1 + Math.min(Game.combo, 20) * 0.1).toFixed(1) : '');
+      Game.explode(c.x, c.y, c.kind === 'gold' ? '#ffc400' : '#00e5ff', 10, 120);
+      AudioFX.pickup(Game.combo);
+    }
+  }
+  // --- mines: drift + pulse, deadly ---
+  for (const m of Game.mines) {
+    m.ph += dt * 3;
+    m.x += m.vx * dt; m.y += m.vy * dt;
+    if (m.x < 30 || m.x > W - 30) m.vx *= -1;
+    if (m.y < 56 || m.y > H - 30) m.vy *= -1;
+    if (Math.hypot(m.x - p.x, m.y - p.y) < m.r + p.r - 2) Game.hitPlayer();
+  }
+  // --- hunters: chase + shoot orbs ---
+  for (let i = Game.hunters.length - 1; i >= 0; i--) {
+    const h = Game.hunters[i]; h.ph += dt * 2;
+    const dx = p.x - h.x, dy = p.y - h.y, d = Math.hypot(dx, dy) || 1;
+    h.x += (dx / d) * (46 + Game.wave * 5) * dt;
+    h.y += (dy / d) * (46 + Game.wave * 5) * dt;
+    h.fireT -= dt;
+    if (h.fireT <= 0 && d < 520) {
+      h.fireT = rand(2.0, 3.0);
+      Game.orbs.push({ x: h.x, y: h.y, vx: (dx / d) * 190, vy: (dy / d) * 190, r: 6, life: 4 });
+      AudioFX.blip(300, 0.1, 'sine', 0.05, 180);
+    }
+    if (d < h.r + p.r - 2) Game.hitPlayer();
+  }
+  // --- bolts ---
+  for (let i = Game.bolts.length - 1; i >= 0; i--) {
+    const b = Game.bolts[i];
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    if (b.life <= 0 || b.x < -20 || b.x > W + 20 || b.y < 30 || b.y > H + 20) { Game.bolts.splice(i, 1); continue; }
+    let consumed = false;
+    for (let j = Game.hunters.length - 1; j >= 0; j--) {
+      const h = Game.hunters[j];
+      if (Math.hypot(b.x - h.x, b.y - h.y) < b.r + h.r) {
+        h.hp--; Game.bolts.splice(i, 1); consumed = true;
+        Game.explode(b.x, b.y, '#ff00cc', 8, 140);
+        if (h.hp <= 0) {
+          Game.hunters.splice(j, 1);
+          Game.kills++;
+          Game.addScore(300, h.x, h.y, 'HUNTER DOWN');
+          Game.explode(h.x, h.y, '#ff00cc', 30, 240);
+          AudioFX.boom();
+        }
+        break;
+      }
+    }
+    if (consumed) continue;
+    for (let j = Game.orbs.length - 1; j >= 0; j--) {
+      const o = Game.orbs[j];
+      if (Math.hypot(b.x - o.x, b.y - o.y) < b.r + o.r + 2) {
+        Game.orbs.splice(j, 1); Game.bolts.splice(i, 1);
+        Game.addScore(25, o.x, o.y, '');
+        Game.explode(o.x, o.y, '#ff5b7a', 6, 100);
+        break;
+      }
+    }
+  }
+  // --- orbs ---
+  for (let i = Game.orbs.length - 1; i >= 0; i--) {
+    const o = Game.orbs[i];
+    o.x += o.vx * dt; o.y += o.vy * dt; o.life -= dt;
+    if (o.life <= 0 || o.x < -20 || o.x > W + 20 || o.y < 30 || o.y > H + 20) { Game.orbs.splice(i, 1); continue; }
+    if (Math.hypot(o.x - p.x, o.y - p.y) < o.r + p.r - 2) { Game.orbs.splice(i, 1); Game.hitPlayer(); }
+  }
+  // --- wave clear ---
+  if (Game.state === 'playing' && Game.cores.length === 0) {
+    Game.state = 'waveclear';
+    Game.waveClearT = 2.4;
+    const bonus = 500 * Game.wave;
+    Game.score += bonus;
+    Game.banner = 'WAVE ' + Game.wave + ' CLEAR  +' + bonus;
+    Game.bannerT = 2.4;
+    AudioFX.wave();
+  }
+  if (Game.state === 'waveclear') {
+    Game.waveClearT -= dt;
+    if (Game.waveClearT <= 0) { Game.startWave(Game.wave + 1); Game.state = 'playing'; }
+  }
+}
+function driftMenu(dt) {
+  for (const c of Game.cores) { c.ph += dt * 1.5; c.y += Math.sin(c.ph) * 6 * dt; }
+}
+function updateParticles(dt) {
+  for (let i = Game.parts.length - 1; i >= 0; i--) {
+    const q = Game.parts[i];
+    q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 0.985; q.vy *= 0.985;
+    if (q.t >= q.life) Game.parts.splice(i, 1);
+  }
+}
+function updateFloats(dt) {
+  for (let i = Game.floats.length - 1; i >= 0; i--) {
+    const f = Game.floats[i];
+    f.t += dt; f.y -= 34 * dt;
+    if (f.t >= f.life) Game.floats.splice(i, 1);
+  }
+}
+
+// ---------- render ----------
+function drawBackground() {
+  ctx.fillStyle = '#04050d';
+  ctx.fillRect(0, 0, W, H);
+  for (const n of nebulas) {
+    const g = ctx.createRadialGradient(n.x, n.y, 10, n.x, n.y, n.r);
+    g.addColorStop(0, n.c); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(n.x - n.r, n.y - n.r, n.r * 2, n.r * 2);
+  }
+  // grid
+  ctx.strokeStyle = 'rgba(60,110,200,0.07)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 60) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 0; y <= H; y += 60) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+  // stars
+  for (const s of stars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(Game.time * 0.9 + s.tw));
+    ctx.fillStyle = 'rgba(200,225,255,' + (a * s.z).toFixed(2) + ')';
+    ctx.fillRect(s.x, s.y, s.s, s.s);
+  }
+}
+function drawGlow(img, x, y, size, alpha) {
+  ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+  ctx.drawImage(img, x - size / 2, y - size / 2, size, size);
+  ctx.globalAlpha = 1;
+}
+function drawShip(x, y, angle, color, scale) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.moveTo(20, 0); ctx.lineTo(-12, -11); ctx.lineTo(-6, 0); ctx.lineTo(-12, 11);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(4, 0, 3.4, 0, TAU);
+  ctx.fillStyle = '#eafcff';
+  ctx.fill();
+  ctx.restore();
+}
+function drawMine(m) {
+  const pulse = 1 + 0.18 * Math.sin(m.ph);
+  drawGlow(SPR.red, m.x, m.y, 64 * pulse, 0.9);
+  ctx.save();
+  ctx.translate(m.x, m.y);
+  ctx.rotate(m.ph * 0.4);
+  ctx.fillStyle = '#2a0a12';
+  ctx.strokeStyle = '#ff2d55';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = i / 8 * TAU;
+    const r = i % 2 === 0 ? 15 : 9;
+    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(a) * r, Math.sin(a) * r);
+  }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#ff2d55';
+  ctx.beginPath(); ctx.arc(0, 0, 4, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawHunter(h) {
+  drawGlow(SPR.magenta, h.x, h.y, 70, 0.85);
+  const a = Math.atan2(Game.player.y - h.y, Game.player.x - h.x);
+  drawShip(h.x, h.y, a, '#ff00cc', 1.05);
+  // hp pips
+  ctx.fillStyle = '#ff7ae0';
+  for (let i = 0; i < h.hp; i++) ctx.fillRect(h.x - 8 + i * 9, h.y - 26, 7, 3);
+}
+function drawCore(c) {
+  const bob = Math.sin(c.ph) * 3;
+  const img = c.kind === 'gold' ? SPR.gold : SPR.cyan;
+  drawGlow(img, c.x, c.y + bob, c.kind === 'gold' ? 56 : 46, 0.95);
+  ctx.save();
+  ctx.translate(c.x, c.y + bob);
+  ctx.rotate(c.ph * 0.6);
+  ctx.fillStyle = c.kind === 'gold' ? '#ffe27a' : '#aef7ff';
+  ctx.beginPath();
+  ctx.moveTo(0, -8); ctx.lineTo(6, 0); ctx.lineTo(0, 8); ctx.lineTo(-6, 0);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawHUD() {
+  // top bar
+  ctx.fillStyle = 'rgba(4,10,24,0.72)';
+  ctx.fillRect(0, 0, W, 40);
+  ctx.strokeStyle = 'rgba(0,229,255,0.35)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, 40.5); ctx.lineTo(W, 40.5); ctx.stroke();
+  // lives (top-left corner)
+  ctx.fillStyle = '#7df9ff';
+  ctx.font = 'bold 13px "Courier New", monospace';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('LIVES', 16, 21);
+  for (let i = 0; i < 3; i++) {
+    const x = 78 + i * 26, y = 21;
+    if (i < Game.lives) { ctx.save(); ctx.translate(x, y); ctx.rotate(-Math.PI / 2); ctx.beginPath(); ctx.moveTo(9, 0); ctx.lineTo(-6, -6); ctx.lineTo(-3, 0); ctx.lineTo(-6, 6); ctx.closePath(); ctx.fillStyle = '#00e5ff'; ctx.fill(); ctx.restore(); }
+    else { ctx.strokeStyle = 'rgba(0,229,255,0.25)'; ctx.strokeRect(x - 7, y - 7, 14, 14); }
+  }
+  // score (top centre)
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#8be9ff';
+  ctx.font = 'bold 13px "Courier New", monospace';
+  ctx.fillText('SCORE', W / 2, 11);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 24px "Courier New", monospace';
+  ctx.fillText(String(Game.score).padStart(6, '0'), W / 2, 28);
+  // wave (top-right corner)
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ffb347';
+  ctx.font = 'bold 13px "Courier New", monospace';
+  ctx.fillText('WAVE', W - 108, 11);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 24px "Courier New", monospace';
+  ctx.fillText(String(Game.wave).padStart(2, '0'), W - 108, 28);
+  ctx.fillStyle = '#ff7ae0';
+  ctx.font = 'bold 13px "Courier New", monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(Game.combo >= 2 ? 'COMBO x' + (1 + Math.min(Game.combo, 20) * 0.1).toFixed(1) : '', W - 92, 21);
+  // cores left
+  ctx.fillStyle = '#4d6a94';
+  ctx.font = '12px "Courier New", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('CORES LEFT: ' + Game.cores.length + '   BEST: ' + String(Math.max(Game.best, Game.score)).padStart(6, '0'), W / 2, H - 12);
+}
+function drawBanner() {
+  if (Game.bannerT <= 0 || !Game.banner) return;
+  const a = Math.min(1, Game.bannerT);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 34px "Courier New", monospace';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 22;
+  ctx.fillText(Game.banner, W / 2, 150);
+  ctx.restore();
+}
+function drawMenu() {
+  drawBackground();
+  // ambient cores drifting
+  for (const c of Game.cores) drawCore(c);
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 64px "Courier New", monospace';
+  ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 30;
+  ctx.fillText('LUMEN DRIFT', W / 2, 210);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#00e5ff';
+  ctx.font = 'bold 18px "Courier New", monospace';
+  ctx.fillText('— NEON SALVAGE ARCADE —', W / 2, 248);
+  ctx.fillStyle = '#cfe9ff';
+  ctx.font = '15px "Courier New", monospace';
+  ctx.fillText('Collect the lumen cores. Dodge the mines. Outgun the hunters.', W / 2, 300);
+  ctx.fillText('Gold cores are worth 250. Chain pickups to raise your combo.', W / 2, 326);
+  ctx.fillStyle = '#ffb347';
+  ctx.font = 'bold 17px "Courier New", monospace';
+  const blink = 0.6 + 0.4 * Math.sin(Game.time * 4);
+  ctx.globalAlpha = blink;
+  ctx.fillText('PRESS ENTER OR CLICK TO LAUNCH', W / 2, 400);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#4d6a94';
+  ctx.font = '13px "Courier New", monospace';
+  ctx.fillText('ARROWS / WASD fly  ·  SPACE / CLICK fire  ·  mouse steers too', W / 2, 440);
+  ctx.fillText('3 LIVES  ·  WAVES ESCALATE  ·  BEST ' + String(Game.best).padStart(6, '0'), W / 2, 466);
+  ctx.restore();
+  drawHUD();
+}
+function drawGameOver() {
+  drawBackground();
+  // fading embers
+  for (const q of Game.parts) {
+    ctx.globalAlpha = Math.max(0, 1 - q.t / q.life);
+    ctx.fillStyle = q.col;
+    ctx.fillRect(q.x - q.r, q.y - q.r, q.r * 2, q.r * 2);
+  }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = 'rgba(4,5,13,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff5b7a';
+  ctx.font = 'bold 52px "Courier New", monospace';
+  ctx.shadowColor = '#ff2d55'; ctx.shadowBlur = 26;
+  ctx.fillText('SIGNAL LOST', W / 2, 190);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 18px "Courier New", monospace';
+  ctx.fillText('FINAL SCORE', W / 2, 250);
+  ctx.fillStyle = '#7df9ff';
+  ctx.font = 'bold 56px "Courier New", monospace';
+  ctx.fillText(String(Game.score).padStart(6, '0'), W / 2, 312);
+  ctx.fillStyle = '#cfe9ff';
+  ctx.font = '16px "Courier New", monospace';
+  ctx.fillText('WAVE REACHED  ' + Game.wave + '    CORES SALVAGED  ' + Game.coresGot + '    HUNTERS DOWN  ' + Game.kills, W / 2, 360);
+  ctx.fillStyle = Game.score >= Game.best && Game.score > 0 ? '#ffc400' : '#8be9ff';
+  ctx.font = 'bold 16px "Courier New", monospace';
+  ctx.fillText(Game.score >= Game.best && Game.score > 0 ? '★ NEW BEST SCORE ★' : 'BEST  ' + String(Game.best).padStart(6, '0'), W / 2, 394);
+  const blink = 0.6 + 0.4 * Math.sin(Game.time * 4);
+  ctx.globalAlpha = blink;
+  ctx.fillStyle = '#ffb347';
+  ctx.font = 'bold 17px "Courier New", monospace';
+  ctx.fillText('PRESS ENTER OR CLICK TO FLY AGAIN', W / 2, 452);
+  ctx.restore();
+  drawHUD();
+}
+function render() {
+  ctx.save();
+  if (Game.shake > 0) ctx.translate(rand(-Game.shake, Game.shake) * 0.5, rand(-Game.shake, Game.shake) * 0.5);
+  if (Game.state === 'menu') { drawMenu(); ctx.restore(); return; }
+  if (Game.state === 'gameover') { drawGameOver(); ctx.restore(); return; }
+  drawBackground();
+  for (const c of Game.cores) drawCore(c);
+  for (const m of Game.mines) drawMine(m);
+  for (const h of Game.hunters) drawHunter(h);
+  // orbs
+  for (const o of Game.orbs) drawGlow(SPR.red, o.x, o.y, 30, 0.95);
+  // bolts
+  ctx.globalCompositeOperation = 'lighter';
+  for (const b of Game.bolts) drawGlow(SPR.white, b.x, b.y, 26, 0.95);
+  ctx.globalCompositeOperation = 'source-over';
+  // player
+  const p = Game.player;
+  if (p) {
+    const blink = p.inv > 0 && Math.floor(Game.time * 12) % 2 === 0;
+    if (!blink) {
+      drawGlow(SPR.cyan, p.x, p.y, 64, 0.8);
+      drawShip(p.x, p.y, p.angle, '#19c8ff', 1);
+      if (p.thrust > 0) {
+        ctx.save();
+        ctx.translate(p.x, p.y); ctx.rotate(p.angle);
+        ctx.fillStyle = '#ffb347';
+        ctx.beginPath();
+        ctx.moveTo(-14, -4); ctx.lineTo(-14 - 12 * p.thrust, 0); ctx.lineTo(-14, 4);
+        ctx.closePath(); ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+  // particles
+  for (const q of Game.parts) {
+    ctx.globalAlpha = Math.max(0, 1 - q.t / q.life);
+    ctx.fillStyle = q.col;
+    ctx.fillRect(q.x - q.r, q.y - q.r, q.r * 2, q.r * 2);
+  }
+  ctx.globalAlpha = 1;
+  // floating score text
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 14px "Courier New", monospace';
+  for (const f of Game.floats) {
+    ctx.globalAlpha = Math.max(0, 1 - f.t / f.life);
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  drawHUD();
+  drawBanner();
+  if (Game.state === 'paused') {
+    ctx.fillStyle = 'rgba(4,5,13,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 40px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('PAUSED', W / 2, H / 2);
+    ctx.font = '15px "Courier New", monospace';
+    ctx.fillStyle = '#8be9ff';
+    ctx.fillText('Press P to resume', W / 2, H / 2 + 36);
+  }
+  ctx.restore();
+}
+
+// ---------- ?shot= modes: deterministic renders for screenshots ----------
+function autopilot(dt) {
+  // steer toward nearest core, fire at nearest hunter
+  const p = Game.player;
+  if (!p) return;
+  let best = null, bd = 1e9;
+  for (const c of Game.cores) { const d = Math.hypot(c.x - p.x, c.y - p.y); if (d < bd) { bd = d; best = c; } }
+  if (best) {
+    const dx = best.x - p.x, dy = best.y - p.y, d = Math.hypot(dx, dy) || 1;
+    p.vx += (dx / d) * 1500 * dt; p.vy += (dy / d) * 1500 * dt;
+    p.angle = Math.atan2(dy, dx);
+    p.thrust = 1;
+  }
+  let foe = null, fd = 1e9;
+  for (const h of Game.hunters) { const d = Math.hypot(h.x - p.x, h.y - p.y); if (d < fd) { fd = d; foe = h; } }
+  if (foe && fd < 460) { p.angle = Math.atan2(foe.y - p.y, foe.x - p.x); keys[' '] = true; }
+  else keys[' '] = false;
+}
+function setupShot(kind) {
+  const params = new URLSearchParams(location.search);
+  const seed = parseInt(params.get('seed') || '7', 10);
+  rng = mulberry32(seed);
+  Game.loadBest();
+  Game.time = 0;
+  if (kind === 'menu') {
+    Game.state = 'menu';
+    Game.score = 0; Game.lives = 3; Game.wave = 1;
+    Game.cores = []; Game.mines = []; Game.hunters = [];
+    // ambient cores kept clear of the title band (y 150..470) and centre column
+    const spots = [[110, 95, 'cyan'], [850, 105, 'gold'], [95, 510, 'gold'], [880, 480, 'cyan'],
+      [700, 530, 'cyan'], [260, 545, 'gold'], [55, 310, 'cyan'], [915, 290, 'gold'], [480, 80, 'cyan']];
+    for (const [x, y, kind2] of spots) {
+      Game.cores.push({ x, y, r: 11, kind: kind2, ph: rand(0, TAU), val: kind2 === 'gold' ? 250 : 100 });
+    }
+    for (let s = 0; s < 120; s++) { Game.time += 1 / 60; driftMenu(1 / 60); }
+    Game.time = 2.5;
+    render();
+    return;
+  }
+  if (kind === 'gameover') {
+    Game.state = 'gameover';
+    Game.score = 4820; Game.wave = 5; Game.lives = 0;
+    Game.coresGot = 87; Game.kills = 14; Game.best = 4820;
+    Game.cores = []; Game.mines = []; Game.hunters = [];
+    Game.player = { x: W / 2, y: H / 2, vx: 0, vy: 0, r: 14, angle: 0, inv: 0, thrust: 0 };
+    Game.explode(W / 2, H / 2 - 40, '#ff5b7a', 40, 260);
+    Game.explode(W / 2 + 120, H / 2 + 60, '#ff00cc', 20, 180);
+    for (let s = 0; s < 40; s++) updateParticles(1 / 60);
+    Game.time = 3.1;
+    render();
+    return;
+  }
+  // play / action: real simulated gameplay
+  const wave = kind === 'action' ? 3 : 2;
+  Game.reset();
+  Game.score = kind === 'action' ? 3420 : 1250;
+  Game.lives = 2;
+  Game.combo = kind === 'action' ? 5 : 3;
+  Game.comboTimer = 2.5;
+  Game.wave = wave;
+  // rebuild wave contents for the target wave
+  Game.cores = []; Game.mines = []; Game.hunters = [];
+  Game.startWave(wave);
+  Game.banner = 'WAVE ' + wave; Game.bannerT = 1.4;
+  const steps = kind === 'action' ? 220 : 210;
+  for (let s = 0; s < steps; s++) {
+    autopilot(1 / 60);
+    step(1 / 60);
+    if (Game.state === 'gameover') break;
+  }
+  keys[' '] = false;
+  if (Game.state === 'gameover') {
+    // autopilot died: revive for the staged frame
+    Game.state = 'playing';
+    Game.lives = 2;
+    Game.player.x = W / 2; Game.player.y = H / 2 + 60;
+    Game.player.vx = 0; Game.player.vy = 0; Game.player.inv = 1;
+  }
+  // stage a lively frame: at least two hunters on screen, bolts in flight
+  while (Game.hunters.length < 2) Game.spawnHunter();
+  const p = Game.player;
+  let foe = null, fd = 1e9;
+  for (const h of Game.hunters) { const d = Math.hypot(h.x - p.x, h.y - p.y); if (d < fd) { fd = d; foe = h; } }
+  if (foe) {
+    p.angle = Math.atan2(foe.y - p.y, foe.x - p.x);
+    for (let i = 0; i < 3; i++) {
+      const dist = 90 + i * 130;
+      Game.bolts.push({ x: p.x + Math.cos(p.angle) * dist, y: p.y + Math.sin(p.angle) * dist,
+        vx: Math.cos(p.angle) * 560, vy: Math.sin(p.angle) * 560, r: 4, life: 0.8 });
+    }
+    Game.explode(foe.x - 24, foe.y + 18, '#ff00cc', 10, 140);
+    Game.explode(p.x + 40, p.y - 30, '#00e5ff', 6, 100);
+  }
+  render();
+}
+
+// ---------- main loop ----------
+Game.loadBest();
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+if (shot) {
+  setupShot(shot);
+} else {
+  Game.state = 'menu';
+  Game.score = 0; Game.lives = 3; Game.wave = 1;
+  Game.player = { x: W / 2, y: H / 2 + 60, vx: 0, vy: 0, r: 14, angle: -Math.PI / 2, inv: 0, thrust: 0 };
+  for (let i = 0; i < 9; i++) Game.spawnCore();
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (Game.state !== 'paused') step(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
